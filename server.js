@@ -34,6 +34,11 @@ const hocuspocus = Server.configure({
   },
 })
 
+// End-to-end encrypted sessions: every frame is forwarded, unread, to the other
+// members of the room. The key is in the fragment of the editor URL, so it never
+// gets here; nothing is stored. token → Set of sockets
+const rooms = new Map()
+
 const app = express()
 app.use(express.static(join(__dirname, 'public')))
 
@@ -96,8 +101,47 @@ watcherWss.on('connection', (ws, req) => {
   ws.on('error', () => {})
 })
 
+const roomWss = new WebSocketServer({ noServer: true })
+
+roomWss.on('connection', (ws, token) => {
+  const room = rooms.get(token) || new Set()
+  rooms.set(token, room)
+  room.add(ws)
+  ws.alive = true
+  ws.on('pong', () => { ws.alive = true })
+  ws.on('message', (data, isBinary) => {
+    if (!isBinary) return
+    for (const other of room) if (other !== ws && other.readyState === 1) other.send(data, { binary: true })
+  })
+  ws.on('close', () => {
+    room.delete(ws)
+    if (room.size === 0) rooms.delete(token)
+  })
+  ws.on('error', () => {})
+})
+
+// Keeps the proxy from closing quiet connections, and drops the dead ones.
+setInterval(() => {
+  for (const ws of roomWss.clients) {
+    if (!ws.alive) { ws.terminate(); continue }
+    ws.alive = false
+    ws.ping()
+  }
+}, 20000)
+
 httpServer.on('upgrade', (request, socket, head) => {
   const url = new URL(request.url, 'http://x')
+  if (url.pathname === '/__e2ee__') {
+    const token = url.searchParams.get('token')
+    // Only a watcher opens a room; an editor joins an existing one.
+    if (!token || (url.searchParams.get('role') !== 'watcher' && !rooms.has(token))) {
+      socket.write('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n')
+      socket.destroy()
+      return
+    }
+    roomWss.handleUpgrade(request, socket, head, ws => roomWss.emit('connection', ws, token))
+    return
+  }
   if (url.pathname === '/__watcher__') {
     watcherWss.handleUpgrade(request, socket, head, ws => {
       watcherWss.emit('connection', ws, request)

@@ -1,5 +1,6 @@
 import * as Y from 'yjs'
 import { HocuspocusProvider } from '@hocuspocus/provider'
+import { SecureSession } from './secure.js'
 import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next'
 import {
   EditorView, keymap, lineNumbers, highlightActiveLineGutter, highlightSpecialChars,
@@ -58,7 +59,11 @@ const editorSetup = [
 const params = new URLSearchParams(location.search)
 const token = params.get('token')
 // Set when the CLI was given a file: the editor shows that file alone.
-const singleFile = params.get('file')
+// An encrypted session names it, and carries its key, in the fragment, which
+// the browser does not send to this relay.
+const secret = new URLSearchParams(location.hash.slice(1))
+const key = secret.get('key')
+const singleFile = secret.get('file') || params.get('file')
 
 if (!token) {
   document.body.innerHTML = `
@@ -96,6 +101,30 @@ const USER_COLORS = [
 const userColor = USER_COLORS[Math.floor(Math.random() * USER_COLORS.length)]
 const userName = `User ${Math.floor(Math.random() * 900 + 100)}`
 
+const relayWs = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`
+
+const secure = key && new SecureSession({
+  relay: relayWs, token, key,
+  onTree: tree => {
+    const container = document.getElementById('file-tree')
+    if (container) renderTree(tree, container)
+  },
+})
+
+// Joins the shared document of a file; returns { awareness, destroy }.
+function connect(path, ydoc) {
+  if (secure) {
+    return { awareness: secure.join(path, ydoc).awareness, destroy: () => secure.leave(path) }
+  }
+  // Token is in the path so it becomes part of the Hocuspocus documentName,
+  // namespacing the Yjs doc per session.
+  return new HocuspocusProvider({
+    url: `${relayWs}/${token}/${path}`,
+    name: `${token}/${path}`,
+    document: ydoc,
+  })
+}
+
 let currentProvider = null
 let currentView = null
 let currentDoc = null
@@ -126,14 +155,7 @@ function openFile(path) {
   const ydoc = new Y.Doc()
   currentDoc = ydoc
 
-  const wsProto = location.protocol === 'https:' ? 'wss' : 'ws'
-  // Token is in the path so it becomes part of the Hocuspocus documentName,
-  // namespacing the Yjs doc per session.
-  const provider = new HocuspocusProvider({
-    url: `${wsProto}://${location.host}/${token}/${path}`,
-    name: `${token}/${path}`,
-    document: ydoc,
-  })
+  const provider = connect(path, ydoc)
   currentProvider = provider
 
   provider.awareness.setLocalStateField('user', { name: userName, color: userColor })
@@ -216,7 +238,7 @@ if (singleFile) {
   document.getElementById('sidebar').remove()
   document.title = singleFile
   openFile(singleFile)
-} else {
+} else if (!secure) {
   const events = new EventSource(`/api/watch?token=${encodeURIComponent(token)}`)
   events.onmessage = e => {
     const tree = JSON.parse(e.data)
